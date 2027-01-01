@@ -119,6 +119,9 @@ class FloatingAssistantService : Service() {
     private var lastSpeechAtMs = 0L
     private var listenStartedAtMs = 0L
     private var autoStopRequested = false
+    private var commandDispatchedForSession = false
+    private var partialDispatchJob: Job? = null
+    private var latestPartialText: String = ""
     private var statusResetJob: Job? = null
     private var pulseAnimJob: Job? = null
     private var visualState: AssistantVisualState = AssistantVisualState.READY
@@ -160,14 +163,15 @@ class FloatingAssistantService : Service() {
                 setVisualState(
                     AssistantVisualState.LISTENING,
                     text,
-                    subText = if (isArabic()) "جارٍ الاستماع..." else "Listening...",
+                    subText = if (isArabic()) "تم التعرف على الكلام..." else "Recognizing command...",
                     showPill = true,
                     showListeningActions = true,
                 )
+                scheduleFastAppCommand(text)
             }
 
             override fun onVoiceCandidates(candidates: List<String>) {
-                handleRecognizedCandidates(candidates)
+                if (!commandDispatchedForSession) handleRecognizedCandidates(candidates)
             }
 
             override fun onVoiceError(message: String) {
@@ -313,6 +317,9 @@ class FloatingAssistantService : Service() {
         lastSpeechAtMs = 0L
         listenStartedAtMs = SystemClock.elapsedRealtime()
         autoStopRequested = false
+        commandDispatchedForSession = false
+        latestPartialText = ""
+        partialDispatchJob?.cancel()
         startIdlePulse()
         scheduleListenTimeout()
 
@@ -342,20 +349,25 @@ class FloatingAssistantService : Service() {
                     setVisualState(
                         AssistantVisualState.LISTENING,
                         text,
-                        subText = if (isArabic()) "جارٍ الاستماع..." else "Listening...",
+                        subText = if (isArabic()) "تم التعرف على الكلام..." else "Recognizing command...",
                         showPill = true,
                         showListeningActions = true,
                     )
+                    scheduleFastAppCommand(text)
                 }
 
                 override fun onResults(candidates: List<String>) {
+                    if (commandDispatchedForSession) return
                     timeoutJob?.cancel()
+                    partialDispatchJob?.cancel()
                     stopIdlePulse()
                     handleRecognizedCandidates(candidates)
                 }
 
                 override fun onError(errorCode: Int, messageAr: String, messageEn: String) {
+                    if (commandDispatchedForSession) return
                     timeoutJob?.cancel()
+                    partialDispatchJob?.cancel()
                     stopIdlePulse()
 
                     // Seamless single fallback to foreground translucent VoiceCommandActivity
@@ -383,7 +395,32 @@ class FloatingAssistantService : Service() {
         recognizer.startListening(currentPrefs.appLanguage)
     }
 
+    /**
+     * Dispatch app open/close commands as soon as a stable partial transcript contains a
+     * complete actionable phrase. This avoids waiting for the recognizer's long end-of-speech
+     * timeout while still ignoring incomplete fragments such as "افتح".
+     */
+    private fun scheduleFastAppCommand(text: String) {
+        if (commandDispatchedForSession || text.isBlank()) return
+        latestPartialText = text
+        partialDispatchJob?.cancel()
+        partialDispatchJob = serviceScope.launch {
+            delay(220L)
+            if (commandDispatchedForSession || latestPartialText != text) return@launch
+            val parsed = findCustomAppCommand(text) ?: CommandParser.parse(text)
+            if (parsed !is CommandIntent.OpenApp && parsed !is CommandIntent.CloseApp) return@launch
+
+            commandDispatchedForSession = true
+            timeoutJob?.cancel()
+            stopIdlePulse()
+            voiceRecognizer?.cancel()
+            VoiceCommandActivity.activeInstance?.cancelFromService()
+            handleRecognizedCandidates(listOf(text))
+        }
+    }
+
     private fun stopListeningInternal(resetUi: Boolean) {
+        partialDispatchJob?.cancel()
         timeoutJob?.cancel()
         stopIdlePulse()
         voiceRecognizer?.cancel()
