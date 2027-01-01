@@ -384,7 +384,8 @@ class FloatingAssistantService : Service() {
     }
 
     private fun handleRecognizedCandidates(candidates: List<String>) {
-        val (bestText, parsed) = CommandParser.parseBest(candidates)
+        val (bestText, parsedFromParser) = CommandParser.parseBest(candidates)
+        val parsed = findCustomAppCommand(bestText) ?: parsedFromParser
         if (bestText.isBlank()) {
             setVisualState(
                 AssistantVisualState.ERROR,
@@ -404,8 +405,32 @@ class FloatingAssistantService : Service() {
     }
 
     private fun executeTextCommand(text: String) {
-        val parsed = CommandParser.parse(text)
+        val parsed = findCustomAppCommand(text) ?: CommandParser.parse(text)
         executeParsedCommand(rawText = text, parsed = parsed, confirmed = false)
+    }
+
+    /** Exact, user-defined phrases take precedence over built-in command parsing. */
+    private fun findCustomAppCommand(rawText: String): CommandIntent? {
+        val phrase = CommandParser.normalize(rawText)
+        if (phrase.isBlank()) return null
+        val prefs = getSharedPreferences("custom_app_voice_commands", Context.MODE_PRIVATE)
+        for ((key, value) in prefs.all) {
+            val savedPhrase = value as? String ?: continue
+            if (CommandParser.normalize(savedPhrase) != phrase) continue
+            val split = key.split(":", limit = 2)
+            if (split.size != 2) continue
+            val packageName = split[1]
+            val appName = runCatching {
+                val app = packageManager.getApplicationInfo(packageName, 0)
+                packageManager.getApplicationLabel(app).toString()
+            }.getOrNull() ?: continue
+            return when (split[0]) {
+                "open" -> CommandIntent.OpenApp(appName)
+                "close" -> CommandIntent.CloseApp(appName)
+                else -> null
+            }
+        }
+        return null
     }
 
     private fun executeParsedCommand(
@@ -1347,8 +1372,14 @@ class FloatingAssistantService : Service() {
                         }
                     }
                 }
+                val commandsButton = Button(this).apply {
+                    text = if (ar) "أوامر" else "Commands"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+                    setOnClickListener { showCustomAppCommandEditor(appName, packageName) }
+                }
                 row.addView(launchButton)
                 row.addView(closeButton)
+                row.addView(commandsButton)
                 list.addView(row)
                 list.addView(View(this).apply {
                     setBackgroundColor(Color.parseColor("#E2E8F0"))
@@ -1379,6 +1410,105 @@ class FloatingAssistantService : Service() {
             isPanelExpanded = false
         }
     }
+    /** Overlay editor for assigning independent voice phrases to launch and close an app. */
+    private fun showCustomAppCommandEditor(appName: String, packageName: String) {
+        if (!Settings.canDrawOverlays(this)) return
+        removePanel()
+        val ar = isArabic()
+        val saved = getSharedPreferences("custom_app_voice_commands", Context.MODE_PRIVATE)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = if (ar) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+            background = GradientDrawable().apply {
+                cornerRadius = dp(20).toFloat()
+                setColor(Color.WHITE)
+                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+            }
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            elevation = dp(16).toFloat()
+        }
+        val title = TextView(this).apply {
+            text = if (ar) "أوامر صوتية مخصصة: $appName" else "Custom voice commands: $appName"
+            setTextColor(COLOR_PRIMARY)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+        }
+        val help = TextView(this).apply {
+            text = if (ar) "اكتب العبارة التي ستقولها للمساعد لكل عملية. تُحفظ على الهاتف وتعمل دون إنترنت." else "Enter the exact phrase you will say for each action. Saved on this phone and works offline."
+            setTextColor(Color.parseColor("#475569"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, dp(8), 0, dp(12))
+        }
+        val openLabel = TextView(this).apply {
+            text = if (ar) "أمر تشغيل التطبيق" else "Launch command"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        }
+        val openInput = EditText(this).apply {
+            hint = if (ar) "مثال: افتح محادثاتي" else "Example: start my messages"
+            setSingleLine(true)
+            setText(saved.getString("open:$packageName", "").orEmpty())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        }
+        val closeLabel = TextView(this).apply {
+            text = if (ar) "أمر الإغلاق" else "Close command"
+            setTextColor(Color.parseColor("#0F172A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(0, dp(10), 0, 0)
+        }
+        val closeInput = EditText(this).apply {
+            hint = if (ar) "مثال: أوقف محادثاتي" else "Example: stop my messages"
+            setSingleLine(true)
+            setText(saved.getString("close:$packageName", "").orEmpty())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        }
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(0, dp(12), 0, 0)
+        }
+        val saveButton = Button(this).apply {
+            text = if (ar) "حفظ الأوامر" else "Save commands"
+            setOnClickListener {
+                val openPhrase = openInput.text.toString().trim()
+                val closePhrase = closeInput.text.toString().trim()
+                if (openPhrase.isBlank() && closePhrase.isBlank()) {
+                    setVisualState(AssistantVisualState.ERROR, if (ar) "اكتب أمراً واحداً على الأقل." else "Enter at least one command.", showPill = true)
+                    return@setOnClickListener
+                }
+                val editor = saved.edit()
+                if (openPhrase.isBlank()) editor.remove("open:$packageName") else editor.putString("open:$packageName", openPhrase)
+                if (closePhrase.isBlank()) editor.remove("close:$packageName") else editor.putString("close:$packageName", closePhrase)
+                editor.apply()
+                setVisualState(AssistantVisualState.SUCCESS, if (ar) "تم حفظ أوامر $appName." else "Saved commands for $appName.", showPill = true)
+                showInstalledApps()
+            }
+        }
+        val cancelButton = Button(this).apply {
+            text = if (ar) "إلغاء" else "Cancel"
+            setOnClickListener { showInstalledApps() }
+        }
+        buttons.addView(saveButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        buttons.addView(cancelButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(title)
+        root.addView(help)
+        root.addView(openLabel)
+        root.addView(openInput)
+        root.addView(closeLabel)
+        root.addView(closeInput)
+        root.addView(buttons)
+        val widthPx = (resources.displayMetrics.widthPixels * 0.90f).toInt().coerceAtMost(dp(380))
+        val params = WindowManager.LayoutParams(widthPx, WindowManager.LayoutParams.WRAP_CONTENT, overlayWindowType(), WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.CENTER }
+        panelView = root
+        try {
+            windowManager?.addView(root, params)
+            isPanelExpanded = true
+        } catch (_: Exception) {
+            panelView = null
+            isPanelExpanded = false
+        }
+    }
+
     private fun removePanel() {
         panelView?.let { v ->
             try {
