@@ -2,5 +2,5 @@
     <string name="app_name">ALAWNI VOICE</string>
     <string name="app_tagline">Offline Voice Assistant</string>
     <string name="file_provider_desc">ALAWNI VOICE Audio Recordings</string>
-    <string name="accessibility_service_desc">Optional service enabling voice commands for Home, Recent Apps, Notifications, and Lock Screen. ALAWNI VOICE does not read private screen content.</string>
+    <string name="accessibility_service_desc">Optional service for Home, Recent Apps, Notifications, Lock Screen, and user-requested app closing. It reads only Android Settings screens during a Force stop request.</string>
 </resources>
