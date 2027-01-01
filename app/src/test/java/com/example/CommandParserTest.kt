@@ -42,6 +42,8 @@ class CommandParserTest {
 
         val waAr = CommandParser.parse("افتح واتساب") as CommandIntent.OpenApp
         assertEquals("whatsapp", waAr.canonicalKey)
+        val waShort = CommandParser.parse("افتح الواتس") as CommandIntent.OpenApp
+        assertEquals("whatsapp", waShort.canonicalKey)
         assertEquals(CommandCategory.APP_LAUNCH, waAr.category)
 
         val ytEn = CommandParser.parse("Can you launch youtube") as CommandIntent.OpenApp
@@ -105,6 +107,8 @@ class CommandParserTest {
 
         val wa1 = CommandParser.parse("إفتح الواتس اب") as CommandIntent.OpenApp
         assertEquals("whatsapp", wa1.canonicalKey)
+        val waShort = CommandParser.parse("افتح الواتس") as CommandIntent.OpenApp
+        assertEquals("whatsapp", waShort.canonicalKey)
 
         val wa2 = CommandParser.parse("افتح لي واتساب") as CommandIntent.OpenApp
         assertEquals("whatsapp", wa2.canonicalKey)
