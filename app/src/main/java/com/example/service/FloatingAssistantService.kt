@@ -20,6 +20,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -114,6 +115,10 @@ class FloatingAssistantService : Service() {
     private var isBubbleVisible = true
     private var isPanelExpanded = false
     private var timeoutJob: Job? = null
+    private var speechDetected = false
+    private var lastSpeechAtMs = 0L
+    private var listenStartedAtMs = 0L
+    private var autoStopRequested = false
     private var statusResetJob: Job? = null
     private var pulseAnimJob: Job? = null
     private var visualState: AssistantVisualState = AssistantVisualState.READY
@@ -304,6 +309,10 @@ class FloatingAssistantService : Service() {
             showPill = true,
             showListeningActions = true,
         )
+        speechDetected = false
+        lastSpeechAtMs = 0L
+        listenStartedAtMs = SystemClock.elapsedRealtime()
+        autoStopRequested = false
         startIdlePulse()
         scheduleListenTimeout()
 
@@ -322,6 +331,11 @@ class FloatingAssistantService : Service() {
 
                 override fun onRmsLevel(normalized: Float) {
                     animatePulseRing(normalized)
+                    // The recorder's visual RMS has a silence floor of 0.08.
+                    if (normalized >= 0.16f) {
+                        speechDetected = true
+                        lastSpeechAtMs = SystemClock.elapsedRealtime()
+                    }
                 }
 
                 override fun onPartialResult(text: String) {
@@ -1577,17 +1591,51 @@ class FloatingAssistantService : Service() {
         AssistantVisualState.ERROR -> COLOR_ERROR
     }
 
+    /**
+     * Finalize TinyASR after a pause; do not cancel and discard the recognized audio.
+     * A grace period allows natural pauses between words.
+     */
     private fun scheduleListenTimeout() {
         timeoutJob?.cancel()
         timeoutJob = serviceScope.launch {
-            delay(currentPrefs.listenTimeoutSeconds * 1000L)
-            if (visualState == AssistantVisualState.LISTENING) {
-                stopListeningInternal(resetUi = false)
-                setVisualState(
-                    AssistantVisualState.READY,
-                    if (isArabic()) "انتهت مدة الاستماع تلقائياً" else "Listening timed out",
-                    showPill = false,
-                )
+            while (visualState == AssistantVisualState.LISTENING && !autoStopRequested) {
+                delay(150L)
+                val now = SystemClock.elapsedRealtime()
+                val elapsed = now - listenStartedAtMs
+                val silence = if (speechDetected) now - lastSpeechAtMs else Long.MAX_VALUE
+
+                if (speechDetected && silence >= 1_350L) {
+                    autoStopRequested = true
+                    stopIdlePulse()
+                    setVisualState(
+                        AssistantVisualState.PROCESSING,
+                        if (isArabic()) "تم التقاط الأمر، جارٍ إنهاء التعرف..." else "Speech captured, finalizing...",
+                        showPill = true,
+                    )
+                    voiceRecognizer?.stopListening()
+                    break
+                }
+
+                if (elapsed >= currentPrefs.listenTimeoutSeconds * 1000L) {
+                    autoStopRequested = true
+                    stopIdlePulse()
+                    if (speechDetected) {
+                        setVisualState(
+                            AssistantVisualState.PROCESSING,
+                            if (isArabic()) "جارٍ إنهاء الأمر..." else "Finalizing command...",
+                            showPill = true,
+                        )
+                        voiceRecognizer?.stopListening()
+                    } else {
+                        stopListeningInternal(resetUi = false)
+                        setVisualState(
+                            AssistantVisualState.READY,
+                            if (isArabic()) "لم أسمع صوتاً. اضغط وتحدث مجدداً." else "No speech detected. Tap and try again.",
+                            showPill = false,
+                        )
+                    }
+                    break
+                }
             }
         }
     }
