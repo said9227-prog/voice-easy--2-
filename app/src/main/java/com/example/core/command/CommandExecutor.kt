@@ -7,6 +7,7 @@ import android.content.Intent
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.provider.MediaStore
@@ -32,15 +33,7 @@ class CommandExecutor(private val context: Context) {
         return when (intent) {
             is CommandIntent.OpenCamera -> openCamera(ar, intent)
             is CommandIntent.OpenApp -> launchAppByName(intent, ar)
-            is CommandIntent.CloseApp -> goHome(
-                intent,
-                label = if (ar) "العودة للرئيسية (${intent.appQuery})" else "Return Home (${intent.appQuery})",
-                overrideMsg = if (ar) {
-                    "لا يسمح Android بإيقاف التطبيقات الأخرى بالقوة، تمت العودة إلى الشاشة الرئيسية."
-                } else {
-                    "Android blocks force-stopping other apps. Returned to the Home screen instead."
-                },
-            )
+            is CommandIntent.CloseApp -> openAppInfoForClose(intent, ar)
 
             CommandIntent.FlashlightOn -> setFlashlight(true, ar, intent)
             CommandIntent.FlashlightOff -> setFlashlight(false, ar, intent)
@@ -171,6 +164,62 @@ class CommandExecutor(private val context: Context) {
                     "I didn't understand \"${intent.rawText}\". Check Command Center for supported phrases."
                 },
                 status = CommandExecutionStatus.UNRECOGNIZED,
+            )
+        }
+    }
+
+    /**
+     * Android does not expose force-stop to ordinary third-party apps. Resolve the requested
+     * launcher app and open its system-owned App Info page so the user can explicitly confirm
+     * Force stop. Never report a force-stop as completed when the OS did not perform it.
+     */
+    private fun openAppInfoForClose(
+        intent: CommandIntent.CloseApp,
+        ar: Boolean,
+    ): CommandExecutionResult {
+        val pm = context.packageManager
+        val query = CommandParser.normalize(intent.appQuery)
+        val canonical = CommandParser.resolveCanonicalAppKey(query)
+        val aliases = (canonical?.let { CommandParser.APP_ALIASES[it].orEmpty() }.orEmpty() + query)
+            .map(CommandParser::normalize)
+            .filter { it.isNotBlank() }
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val match = pm.queryIntentActivities(launcher, 0).firstOrNull { info ->
+            val label = CommandParser.normalize(info.loadLabel(pm).toString())
+            val pkg = info.activityInfo.packageName.lowercase(Locale.ROOT)
+            aliases.any { alias ->
+                label == alias || label.replace(" ", "") == alias.replace(" ", "") ||
+                    (alias.length >= 3 && (label.contains(alias) || pkg.contains(alias.replace(" ", ""))))
+            }
+        } ?: return CommandExecutionResult(
+            intent = intent,
+            understoodLabel = if (ar) "إغلاق ${intent.appQuery}" else "Close ${intent.appQuery}",
+            message = if (ar) "لم أجد التطبيق «${intent.appQuery}» ضمن التطبيقات القابلة للتشغيل." else "Could not find launchable app «${intent.appQuery}».",
+            status = CommandExecutionStatus.FAILED,
+        )
+
+        val appName = match.loadLabel(pm).toString()
+        return try {
+            context.startActivity(
+                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${match.activityInfo.packageName}"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            CommandExecutionResult(
+                intent = intent,
+                understoodLabel = if (ar) "إغلاق $appName" else "Close $appName",
+                message = if (ar) {
+                    "فتحت معلومات $appName. اضغط «فرض الإيقاف» في صفحة Android لإغلاقه؛ النظام لا يسمح للتطبيق بإيقاف تطبيق آخر مباشرة."
+                } else {
+                    "Opened $appName app info. Tap Force stop there; Android does not let this app force-stop another app directly."
+                },
+                status = CommandExecutionStatus.EXECUTED,
+            )
+        } catch (error: Exception) {
+            CommandExecutionResult(
+                intent = intent,
+                understoodLabel = if (ar) "إغلاق $appName" else "Close $appName",
+                message = error.message ?: if (ar) "تعذر فتح معلومات التطبيق." else "Could not open app info.",
+                status = CommandExecutionStatus.FAILED,
             )
         }
     }
