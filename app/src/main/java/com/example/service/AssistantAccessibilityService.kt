@@ -35,14 +35,14 @@ class AssistantAccessibilityService : AccessibilityService() {
         if (event.packageName?.toString() != "com.android.settings") return
         val root = rootInActiveWindow ?: return
         when (stage) {
-            Stage.FIND_FORCE_STOP -> clickMatching(root, setOf("force stop", "فرض الإيقاف", "إيقاف إجباري"))?.let {
+            Stage.FIND_FORCE_STOP -> if (clickMatching(root, setOf("force stop", "فرض الإيقاف", "إيقاف إجباري")) == true) {
                 stage = Stage.CONFIRM_FORCE_STOP
                 armTimeout()
             }
-            Stage.CONFIRM_FORCE_STOP -> clickMatching(
+            Stage.CONFIRM_FORCE_STOP -> if (clickMatching(
                 root,
                 setOf("ok", "موافق", "force stop", "فرض الإيقاف", "إيقاف إجباري"),
-            )?.let {
+            ) == true) {
                 clearPending()
             }
             Stage.IDLE -> Unit
