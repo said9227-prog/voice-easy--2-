@@ -106,7 +106,8 @@ jobs:
 
           # Verify static archives are non-empty and built for Android ABIs
           test -s native/prebuilt/arm64-v8a/libtinyasr.a
-          "${TOOLCHAIN}/llvm-readobj" --file-headers native/prebuilt/arm64-v8a/libtinyasr.a | grep -m1 "Arch:"
+          "${TOOLCHAIN}/llvm-readobj" --file-headers native/prebuilt/arm64-v8a/libtinyasr.a > "${RUNNER_TEMP}/tinyasr-archive-headers.txt"
+          grep -m1 "Arch: aarch64" "${RUNNER_TEMP}/tinyasr-archive-headers.txt"
           ls -lh native/prebuilt/arm64-v8a/
 
       - name: Configure debug keystore from GitHub Secrets (with safe fallback)
