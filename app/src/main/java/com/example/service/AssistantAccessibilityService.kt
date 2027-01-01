@@ -71,22 +71,15 @@ class AssistantAccessibilityService : AccessibilityService() {
         return null
     }
 
+    /**
+     * "Close app" means leave the foreground app and return to the launcher.
+     * Android does not allow ordinary apps to force-stop another app. Do not open
+     * App Info or simulate taps on Settings; use the supported Home global action.
+     */
     fun requestForceStop(packageName: String, appLabel: String): Boolean {
         if (packageName.isBlank()) return false
-        pendingPackage = packageName
-        pendingLabel = appLabel
-        stage = Stage.FIND_FORCE_STOP
-        armTimeout()
-        return runCatching {
-            startActivity(
-                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-            )
-            true
-        }.getOrElse {
-            clearPending()
-            false
-        }
+        clearPending()
+        return performGlobalAction(GLOBAL_ACTION_HOME)
     }
 
     private fun armTimeout() {
