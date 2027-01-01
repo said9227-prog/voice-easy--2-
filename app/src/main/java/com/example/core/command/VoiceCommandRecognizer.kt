@@ -191,8 +191,18 @@ class VoiceCommandRecognizer(
     fun destroy() {
         if (destroyed) return
         destroyed = true
-        cancel()
-        scope.cancel()
+        active = false
+        operationJob?.cancel()
+        consumerJob?.cancel()
+        consumerJob = null
+        container.audioRecorder.cancel()
+        scope.launch {
+            try {
+                container.tinyAsrEngine.stopSession()
+            } finally {
+                scope.cancel()
+            }
+        }
     }
 
     private fun consumeEvents(events: List<TinyAsrEvent>) {
