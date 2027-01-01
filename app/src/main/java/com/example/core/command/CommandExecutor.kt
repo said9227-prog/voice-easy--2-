@@ -199,26 +199,25 @@ class CommandExecutor(private val context: Context) {
         )
 
         val appName = match.loadLabel(pm).toString()
-        return try {
-            context.startActivity(
-                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${match.activityInfo.packageName}"))
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        val accessibility = com.example.service.AssistantAccessibilityService.instance
+            ?: return CommandExecutionResult(
+                intent = intent,
+                understoodLabel = if (ar) "إغلاق $appName" else "Close $appName",
+                message = if (ar) "لتنفيذ الإغلاق التلقائي فعّل خدمة الوصول الخاصة بـ Voice Easy من إعدادات إمكانية الوصول، ثم أعد الأمر." else "Enable Voice Easy Accessibility in Android Accessibility settings, then repeat the close command.",
+                status = CommandExecutionStatus.FAILED,
             )
+        return if (accessibility.requestForceStop(match.activityInfo.packageName, appName)) {
             CommandExecutionResult(
                 intent = intent,
                 understoodLabel = if (ar) "إغلاق $appName" else "Close $appName",
-                message = if (ar) {
-                    "فتحت معلومات $appName. اضغط «فرض الإيقاف» في صفحة Android لإغلاقه؛ النظام لا يسمح للتطبيق بإيقاف تطبيق آخر مباشرة."
-                } else {
-                    "Opened $appName app info. Tap Force stop there; Android does not let this app force-stop another app directly."
-                },
+                message = if (ar) "جارٍ إغلاق $appName عبر شاشة Android وتأكيد فرض الإيقاف تلقائياً." else "Completing Android's Force stop confirmation for $appName.",
                 status = CommandExecutionStatus.EXECUTED,
             )
-        } catch (error: Exception) {
+        } else {
             CommandExecutionResult(
                 intent = intent,
                 understoodLabel = if (ar) "إغلاق $appName" else "Close $appName",
-                message = error.message ?: if (ar) "تعذر فتح معلومات التطبيق." else "Could not open app info.",
+                message = if (ar) "تعذر فتح شاشة فرض الإيقاف." else "Could not open the Force stop screen.",
                 status = CommandExecutionStatus.FAILED,
             )
         }
