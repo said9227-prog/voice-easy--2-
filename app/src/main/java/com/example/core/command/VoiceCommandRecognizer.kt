@@ -133,18 +133,12 @@ class VoiceCommandRecognizer(
                 consumerJob?.cancel()
                 consumerJob = scope.launch {
                     for (frame in container.audioRecorder.audioFrames) {
-                        if (!active) break
+                        // Drain buffered frames after stop so session_finish receives the full queue.
+                        listener.onRmsLevel(container.audioRecorder.amplitude.value)
                         val result = container.tinyAsrEngine.acceptAudio(frame)
                         result.onSuccess(::consumeEvents).onFailure {
                             if (active) reportError(SpeechRecognizer.ERROR_CLIENT, it.message ?: "خطأ في استدلال TinyASR.", it.message ?: "TinyASR inference error.")
                         }
-                    }
-                }
-                // AudioRecorderManager exposes normalized RMS in [0,1].
-                launch {
-                    while (active) {
-                        listener.onRmsLevel(container.audioRecorder.amplitude.value)
-                        kotlinx.coroutines.delay(100L)
                     }
                 }
             } catch (cancelled: CancellationException) {
