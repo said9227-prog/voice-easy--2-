@@ -15,6 +15,7 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -24,7 +25,9 @@ import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
 import android.speech.SpeechRecognizer
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -36,6 +39,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -1164,7 +1168,13 @@ class FloatingAssistantService : Service() {
             setOnClickListener { hideBubble() }
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        val installedAppsBtn = Button(this).apply {
+            text = if (ar) "قائمة التطبيقات" else "Apps"
+            setOnClickListener { showInstalledApps() }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.15f)
+        }
         utilRow.addView(openAppBtn)
+        utilRow.addView(installedAppsBtn)
         utilRow.addView(hideBtn)
 
         val lastTv = TextView(this).apply {
@@ -1202,6 +1212,173 @@ class FloatingAssistantService : Service() {
         }
     }
 
+    /**
+     * Shows user-launchable apps visible under Android package-visibility rules.
+     * The MAIN/LAUNCHER manifest query avoids the broad QUERY_ALL_PACKAGES permission.
+     */
+    @SuppressLint("QueryPermissionsNeeded")
+    private fun showInstalledApps() {
+        if (!Settings.canDrawOverlays(this)) return
+        removePanel()
+        val ar = isArabic()
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = if (ar) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+            background = GradientDrawable().apply {
+                cornerRadius = dp(20).toFloat()
+                setColor(Color.WHITE)
+                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+            }
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            elevation = dp(14).toFloat()
+        }
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val title = TextView(this).apply {
+            text = if (ar) "تطبيقات الهاتف" else "Phone apps"
+            setTextColor(COLOR_PRIMARY)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val back = Button(this).apply {
+            text = if (ar) "رجوع" else "Back"
+            setOnClickListener { expandPanel() }
+        }
+        header.addView(title)
+        header.addView(back)
+        val hint = TextView(this).apply {
+            text = if (ar) "اختر التطبيق لتشغيله. زر «إغلاق» يفتح صفحة معلومات التطبيق؛ أكمل الإيقاف من Android." else "Choose an app to launch. Close opens Android app info; confirm Force stop there."
+            setTextColor(Color.parseColor("#475569"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, dp(3), 0, dp(8))
+        }
+        val search = EditText(this).apply {
+            hint = if (ar) "ابحث عن تطبيق..." else "Search apps..."
+            setSingleLine(true)
+            inputType = InputType.TYPE_CLASS_TEXT
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(Color.parseColor("#F1F5F9"))
+            }
+        }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val scroll = ScrollView(this).apply {
+            isFillViewport = false
+            addView(list, ScrollView.LayoutParams(ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT))
+        }
+        val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val installedApps = packageManager.queryIntentActivities(launcherIntent, 0)
+            .distinctBy { it.activityInfo.packageName }
+            .sortedBy { it.loadLabel(packageManager).toString().lowercase(java.util.Locale.ROOT) }
+        fun renderApps(query: String) {
+            list.removeAllViews()
+            val q = CommandParser.normalize(query)
+            val matches = installedApps.filter { info ->
+                val label = info.loadLabel(packageManager).toString()
+                q.isBlank() || CommandParser.normalize(label).contains(q) ||
+                    info.activityInfo.packageName.lowercase(java.util.Locale.ROOT).contains(q.replace(" ", ""))
+            }
+            if (matches.isEmpty()) {
+                list.addView(TextView(this).apply {
+                    text = if (ar) "لا توجد تطبيقات مطابقة." else "No matching apps."
+                    setTextColor(Color.DKGRAY)
+                    setPadding(dp(8), dp(18), dp(8), dp(18))
+                })
+                return
+            }
+            for (appInfo in matches) {
+                val appName = appInfo.loadLabel(packageManager).toString()
+                val packageName = appInfo.activityInfo.packageName
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(4), dp(5), dp(4), dp(5))
+                }
+                val icon = ImageView(this).apply {
+                    setImageDrawable(appInfo.loadIcon(packageManager))
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                }
+                row.addView(icon, LinearLayout.LayoutParams(dp(38), dp(38)))
+                val name = TextView(this).apply {
+                    text = "$appName\n$packageName"
+                    setTextColor(Color.parseColor("#0F172A"))
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    setPadding(dp(8), 0, dp(4), 0)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                row.addView(name)
+                val launchButton = Button(this).apply {
+                    text = if (ar) "فتح" else "Open"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setOnClickListener {
+                        val launch = packageManager.getLaunchIntentForPackage(packageName)
+                        if (launch == null) {
+                            setVisualState(AssistantVisualState.ERROR, if (ar) "لا يوجد مدخل تشغيل لهذا التطبيق." else "This app has no launch activity.", showPill = true)
+                        } else {
+                            runCatching {
+                                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                startActivity(launch)
+                                setVisualState(AssistantVisualState.SUCCESS, if (ar) "تم فتح $appName." else "Opened $appName.", showPill = true)
+                            }.onFailure {
+                                setVisualState(AssistantVisualState.ERROR, it.message ?: if (ar) "تعذر فتح التطبيق." else "Could not open app.", showPill = true)
+                            }
+                            removePanel()
+                        }
+                    }
+                }
+                val closeButton = Button(this).apply {
+                    text = if (ar) "إغلاق" else "Close"
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setOnClickListener {
+                        // Android does not let ordinary apps force-stop another package.
+                        // Hand off to the system App Info page for the user's confirmation.
+                        runCatching {
+                            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                            removePanel()
+                        }.onFailure {
+                            setVisualState(AssistantVisualState.ERROR, it.message ?: if (ar) "تعذر فتح معلومات التطبيق." else "Could not open app info.", showPill = true)
+                        }
+                    }
+                }
+                row.addView(launchButton)
+                row.addView(closeButton)
+                list.addView(row)
+                list.addView(View(this).apply {
+                    setBackgroundColor(Color.parseColor("#E2E8F0"))
+                    layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1))
+                })
+            }
+            title.text = if (ar) "تطبيقات الهاتف (${matches.size})" else "Phone apps (${matches.size})"
+        }
+        renderApps("")
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = renderApps(s?.toString().orEmpty())
+            override fun afterTextChanged(s: Editable?) = Unit
+        })
+        root.addView(header)
+        root.addView(hint)
+        root.addView(search)
+        root.addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        val widthPx = (resources.displayMetrics.widthPixels * 0.92f).toInt().coerceAtMost(dp(380))
+        val heightPx = (resources.displayMetrics.heightPixels * 0.78f).toInt()
+        val params = WindowManager.LayoutParams(widthPx, heightPx, overlayWindowType(), WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL, PixelFormat.TRANSLUCENT).apply { gravity = Gravity.CENTER }
+        panelView = root
+        try {
+            windowManager?.addView(root, params)
+            isPanelExpanded = true
+        } catch (_: Exception) {
+            panelView = null
+            isPanelExpanded = false
+        }
+    }
     private fun removePanel() {
         panelView?.let { v ->
             try {
