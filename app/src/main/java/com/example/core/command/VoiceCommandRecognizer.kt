@@ -1,29 +1,32 @@
 package com.example.core.command
 
 import android.content.Context
-import android.content.Intent
-import android.os.Build
-import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.speech.RecognitionListener
-import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import com.example.VoiceEasyApp
+import com.example.core.model.ModelCatalog
+import com.example.core.nativeengine.EngineAvailability
+import com.example.core.nativeengine.TinyAsrEventParser
 import com.example.domain.model.AppLanguage
+import com.example.domain.model.TinyAsrEvent
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Lifecycle-safe wrapper around Android's official [SpeechRecognizer] for instant,
- * high-accuracy floating voice commands.
+ * Floating-command adapter backed by the exact same offline Telegram TinyASR engine,
+ * model manager and 16 kHz AudioRecorderManager used by the main dictation screen.
  *
- * - Prefers on-device offline recognition on Android 12+ when available.
- * - Seamlessly falls back to the standard SpeechRecognizer if an on-device language pack
- *   is missing or unsupported.
- * - Requests up to 5 N-best hypotheses so [CommandParser.parseBest] can pick the exact
- *   matching command even for dialect phrasings (e.g. "إفتح الواتس اب", "افتح الكاميرا").
- * - Always executes recognizer calls on the Main Looper.
+ * No Android SpeechRecognizer / Google language pack is involved in this path.
+ * The shared engine serializes JNI calls on its dedicated inference thread.
  */
 class VoiceCommandRecognizer(
-    private val context: Context,
+    context: Context,
     private val listener: Listener,
 ) {
     interface Listener {
@@ -34,228 +37,193 @@ class VoiceCommandRecognizer(
         fun onError(errorCode: Int, messageAr: String, messageEn: String)
     }
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private var recognizer: SpeechRecognizer? = null
-    private var usingOnDevice: Boolean = false
-    private var didFallbackToDefault: Boolean = false
-    private var activeSessionId: Int = 0
-    private var currentLanguage: AppLanguage = AppLanguage.ARABIC
-    private var lastPartialText: String = ""
+    private val app = context.applicationContext as VoiceEasyApp
+    private val container = app.container
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    @Volatile private var active = false
+    @Volatile private var destroyed = false
+    private var operationJob: Job? = null
+    private var consumerJob: Job? = null
+    private var committedText = ""
+    private var partialText = ""
+    private var selectedLanguage = AppLanguage.ARABIC
 
     fun startListening(language: AppLanguage) {
-        runOnMain {
-            currentLanguage = language
-            didFallbackToDefault = false
-            lastPartialText = ""
-            startInternal(preferOnDevice = true)
+        if (destroyed || active || operationJob?.isActive == true) return
+        selectedLanguage = language
+        operationJob = scope.launch {
+            try {
+                // Do not steal the microphone or replace a live dictation session.
+                if (container.audioRecorder.isRecording) {
+                    reportError(SpeechRecognizer.ERROR_RECOGNIZER_BUSY, "أوقف التسجيل الرئيسي أولاً ثم استخدم المساعد العائم.", "Stop the main dictation before using the floating assistant.")
+                    return@launch
+                }
+
+                val prefs = container.preferencesRepository.preferences.first()
+                val langCode = prefs.recognitionLanguage.trim().lowercase()
+                    .ifBlank { if (language == AppLanguage.ARABIC) "ar" else "en" }
+                val modelSpec = ModelCatalog.findModelForLanguage(langCode)
+                if (modelSpec == null) {
+                    reportError(SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, "لا توجد حزمة TinyASR للغة المحددة ($langCode).", "No TinyASR model is available for the selected language ($langCode).")
+                    return@launch
+                }
+
+                val availability = container.tinyAsrEngine.initialize()
+                if (availability is EngineAvailability.Unavailable) {
+                    reportError(SpeechRecognizer.ERROR_CLIENT, availability.reason, availability.reason)
+                    return@launch
+                }
+                val vadSpec = ModelCatalog.sileroVad
+                if (!container.modelManager.isInstalled(modelSpec) || !container.modelManager.isInstalled(vadSpec)) {
+                    reportError(SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE, "حمّل نموذج اللغة وSilero VAD من صفحة النماذج أولاً.", "Download the selected language model and Silero VAD first.")
+                    return@launch
+                }
+
+                val paraFile = container.modelManager.getUnpackedFile(ModelCatalog.tinyPar)
+                    .takeIf { it.exists() }
+                val loaded = withTimeoutOrNull(20_000L) {
+                    container.tinyAsrEngine.loadModel(
+                        asrModelFile = container.modelManager.getUnpackedFile(modelSpec),
+                        vadModelFile = container.modelManager.getUnpackedFile(vadSpec),
+                        paraModelFile = paraFile,
+                        performanceMode = prefs.performanceMode,
+                    )
+                } ?: Result.failure(IllegalStateException("Timed out loading TinyASR model."))
+                val availableLanguages = loaded.getOrElse {
+                    reportError(SpeechRecognizer.ERROR_CLIENT, it.message ?: "تعذر تحميل نموذج TinyASR.", it.message ?: "Failed to load TinyASR model.")
+                    return@launch
+                }
+                val normalizedAvailable = availableLanguages.map { it.replace('_', '-').lowercase() }
+                if (normalizedAvailable.none { it == langCode.replace('_', '-').lowercase() }) {
+                    reportError(SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED, "النموذج المحمّل لا يحتوي على اللغة $langCode.", "The loaded model does not contain language $langCode.")
+                    return@launch
+                }
+
+                val session = withTimeoutOrNull(8_000L) {
+                    container.tinyAsrEngine.startSession(langCode, prefs.performanceMode)
+                } ?: Result.failure(IllegalStateException("Timed out starting TinyASR session."))
+                session.getOrElse {
+                    reportError(SpeechRecognizer.ERROR_CLIENT, it.message ?: "تعذر بدء جلسة TinyASR.", it.message ?: "Failed to start TinyASR session.")
+                    return@launch
+                }
+
+                committedText = ""
+                partialText = ""
+                var recorderError: String? = null
+                container.audioRecorder.start(
+                    scope = scope,
+                    saveWavFile = false,
+                    onFocusLost = { stopListening() },
+                    onError = { message ->
+                        recorderError = message
+                        scope.launch {
+                            if (active) reportError(SpeechRecognizer.ERROR_AUDIO, message, message)
+                        }
+                    },
+                )
+                if (!container.audioRecorder.isRecording) {
+                    container.tinyAsrEngine.stopSession()
+                    reportError(SpeechRecognizer.ERROR_AUDIO, recorderError ?: "تعذر تشغيل الميكروفون.", recorderError ?: "Could not start microphone.")
+                    return@launch
+                }
+
+                active = true
+                listener.onReadyForSpeech()
+                consumerJob?.cancel()
+                consumerJob = scope.launch {
+                    for (frame in container.audioRecorder.audioFrames) {
+                        if (!active) break
+                        val result = container.tinyAsrEngine.acceptAudio(frame)
+                        result.onSuccess(::consumeEvents).onFailure {
+                            if (active) reportError(SpeechRecognizer.ERROR_CLIENT, it.message ?: "خطأ في استدلال TinyASR.", it.message ?: "TinyASR inference error.")
+                        }
+                    }
+                }
+                // AudioRecorderManager exposes normalized RMS in [0,1].
+                launch {
+                    while (active) {
+                        listener.onRmsLevel(container.audioRecorder.amplitude.value)
+                        kotlinx.coroutines.delay(100L)
+                    }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                if (!destroyed) reportError(SpeechRecognizer.ERROR_CLIENT, error.message ?: "حدث خطأ أثناء تشغيل TinyASR.", error.message ?: "TinyASR startup failed.")
+            }
         }
     }
 
     fun stopListening() {
-        runOnMain {
+        if (!active) return
+        active = false
+        scope.launch {
             try {
-                recognizer?.stopListening()
-            } catch (_: Exception) {
+                container.audioRecorder.stop()
+                val consumer = consumerJob
+                consumerJob = null
+                if (consumer != null) {
+                    val joined = withTimeoutOrNull(2_500L) { consumer.join(); true } ?: false
+                    if (!joined) consumer.cancel()
+                }
+                val finalEvents = withTimeoutOrNull(5_000L) { container.tinyAsrEngine.getFinalResult() }
+                finalEvents?.onSuccess(::consumeEvents)
+                container.tinyAsrEngine.stopSession()
+                val finalText = (committedText + if (partialText.isNotBlank()) " $partialText" else "").trim()
+                if (finalText.isBlank()) {
+                    reportError(SpeechRecognizer.ERROR_NO_MATCH, "لم أسمع أمراً واضحاً. اضغط وتحدث مجدداً.", "No clear command was recognized. Tap and try again.")
+                } else {
+                    listener.onResults(listOf(finalText))
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Throwable) {
+                container.tinyAsrEngine.stopSession()
+                reportError(SpeechRecognizer.ERROR_CLIENT, error.message ?: "تعذر إنهاء التعرف الصوتي.", error.message ?: "Failed to finish recognition.")
             }
         }
     }
 
     fun cancel() {
-        runOnMain {
-            activeSessionId++
-            try {
-                recognizer?.cancel()
-            } catch (_: Exception) {
-            }
-        }
+        active = false
+        operationJob?.cancel()
+        consumerJob?.cancel()
+        consumerJob = null
+        container.audioRecorder.cancel()
+        scope.launch { container.tinyAsrEngine.stopSession() }
     }
 
     fun destroy() {
-        runOnMain {
-            activeSessionId++
-            destroyRecognizerOnly()
-        }
+        if (destroyed) return
+        destroyed = true
+        cancel()
+        scope.cancel()
     }
 
-    private fun startInternal(preferOnDevice: Boolean) {
-        destroyRecognizerOnly()
-        val sessionId = ++activeSessionId
-
-        val canUseOnDevice = preferOnDevice &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            runCatching { SpeechRecognizer.isOnDeviceRecognitionAvailable(context) }.getOrDefault(false)
-
-        val created = try {
-            if (canUseOnDevice && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                usingOnDevice = true
-                SpeechRecognizer.createOnDeviceSpeechRecognizer(context)
+    private fun consumeEvents(events: List<TinyAsrEvent>) {
+        if (events.isEmpty()) return
+        for (event in events) {
+            if (event.replacedText != null) {
+                committedText = event.replacedText
+                partialText = ""
             } else {
-                usingOnDevice = false
-                if (!SpeechRecognizer.isRecognitionAvailable(context)) {
-                    listener.onError(
-                        SpeechRecognizer.ERROR_CLIENT,
-                        "لا يوجد محرك تعرف صوتي متاح على هذا الجهاز.",
-                        "No speech recognition service available on this device.",
-                    )
-                    return
+                for (word in event.committedWords) {
+                    committedText = TinyAsrEventParser.appendCommittedChunk(committedText, word)
                 }
-                SpeechRecognizer.createSpeechRecognizer(context)
+                if (event.committedWords.isNotEmpty() && event.partialText.isEmpty()) partialText = ""
             }
-        } catch (_: Exception) {
-            if (canUseOnDevice && !didFallbackToDefault) {
-                didFallbackToDefault = true
-                startInternal(preferOnDevice = false)
-                return
-            }
-            listener.onError(
-                SpeechRecognizer.ERROR_CLIENT,
-                "تعذر تشغيل الميكروفون للتعرف الصوتي.",
-                "Failed to initialize speech recognizer.",
-            )
-            return
+            if (event.partialText.isNotEmpty()) partialText = event.partialText
         }
-
-        recognizer = created
-        created.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {
-                if (sessionId != activeSessionId) return
-                listener.onReadyForSpeech()
-            }
-
-            override fun onBeginningOfSpeech() = Unit
-
-            override fun onRmsChanged(rmsdB: Float) {
-                if (sessionId != activeSessionId) return
-                // SpeechRecognizer rmsdB typically ranges from ~ -2 dB (silence) to ~ 10 dB (loud)
-                val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
-                listener.onRmsLevel(normalized)
-            }
-
-            override fun onBufferReceived(buffer: ByteArray?) = Unit
-
-            override fun onEndOfSpeech() = Unit
-
-            override fun onError(error: Int) {
-                if (sessionId != activeSessionId) return
-
-                // Automatic single fallback from on-device to standard recognizer when pack missing
-                val canFallback = usingOnDevice && !didFallbackToDefault && (
-                    error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
-                        error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
-                        error == 13 || // ERROR_LANGUAGE_UNAVAILABLE (API 31)
-                        error == 12 || // ERROR_LANGUAGE_NOT_SUPPORTED (API 31)
-                        error == SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT ||
-                        error == SpeechRecognizer.ERROR_CLIENT
-                    )
-                if (canFallback) {
-                    didFallbackToDefault = true
-                    startInternal(preferOnDevice = false)
-                    return
-                }
-
-                // If recognizer timed out after already capturing clear partial speech, use it!
-                if ((error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) &&
-                    lastPartialText.isNotBlank()
-                ) {
-                    val candidate = lastPartialText.trim()
-                    lastPartialText = ""
-                    listener.onResults(listOf(candidate))
-                    return
-                }
-
-                val (msgAr, msgEn) = mapError(error)
-                listener.onError(error, msgAr, msgEn)
-            }
-
-            override fun onResults(results: Bundle?) {
-                if (sessionId != activeSessionId) return
-                val matches = results
-                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.map { it.trim() }
-                    ?.filter { it.isNotEmpty() }
-                    .orEmpty()
-
-                val finalCandidates = when {
-                    matches.isNotEmpty() -> matches
-                    lastPartialText.isNotBlank() -> listOf(lastPartialText.trim())
-                    else -> emptyList()
-                }
-                lastPartialText = ""
-
-                if (finalCandidates.isEmpty()) {
-                    listener.onError(
-                        SpeechRecognizer.ERROR_NO_MATCH,
-                        "لم أفهم الكلام، اضغط وتحدث بوضوح.",
-                        "Didn't catch that. Tap and speak clearly.",
-                    )
-                } else {
-                    listener.onResults(finalCandidates)
-                }
-            }
-
-            override fun onPartialResults(partialResults: Bundle?) {
-                if (sessionId != activeSessionId) return
-                val partial = partialResults
-                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    ?.firstOrNull()
-                    ?.trim()
-                    .orEmpty()
-                if (partial.isNotEmpty()) {
-                    lastPartialText = partial
-                    listener.onPartialResult(partial)
-                }
-            }
-
-            override fun onEvent(eventType: Int, params: Bundle?) = Unit
-        })
-
-        val langTag = if (currentLanguage == AppLanguage.ARABIC) "ar-SA" else "en-US"
-        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, langTag)
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, langTag)
-            putExtra(RecognizerIntent.EXTRA_ONLY_RETURN_LANGUAGE_PREFERENCE, false)
-            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
-            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 900L)
-            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 400L)
-        }
-
-        try {
-            created.startListening(intent)
-        } catch (_: Exception) {
-            if (usingOnDevice && !didFallbackToDefault) {
-                didFallbackToDefault = true
-                startInternal(preferOnDevice = false)
-            } else {
-                listener.onError(
-                    SpeechRecognizer.ERROR_CLIENT,
-                    "تعذر بدء الاستماع الصوتي.",
-                    "Could not start listening.",
-                )
-            }
-        }
+        val visible = (committedText + if (partialText.isNotBlank()) " $partialText" else "").trim()
+        if (visible.isNotEmpty()) listener.onPartialResult(visible)
     }
 
-    private fun destroyRecognizerOnly() {
-        val current = recognizer
-        recognizer = null
-        try {
-            current?.cancel()
-            current?.destroy()
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun runOnMain(block: () -> Unit) {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            block()
-        } else {
-            mainHandler.post(block)
-        }
+    private fun reportError(code: Int, arabic: String, english: String) {
+        active = false
+        runCatching { container.audioRecorder.stop() }
+        scope.launch { runCatching { container.tinyAsrEngine.stopSession() } }
+        listener.onError(code, arabic, english)
     }
 
     companion object {
@@ -264,17 +232,13 @@ class VoiceCommandRecognizer(
                 "تعذر التقاط الصوت من الميكروفون." to "Microphone audio capture error."
             SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
                 "يرجى منح إذن الميكروفون أولاً." to "Please grant microphone permission first."
-            SpeechRecognizer.ERROR_NO_MATCH ->
+            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
                 "لم أسمع أمراً واضحاً، حاول مجدداً." to "Didn't catch a clear command. Try again."
-            SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
-                "لم يتم رصد صوت. اضغط وتحدث." to "No speech detected. Tap and speak."
-            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-                "الحزمة الصوتية غير متاحة دون إنترنت." to "Offline speech pack unavailable without network."
             SpeechRecognizer.ERROR_RECOGNIZER_BUSY ->
-                "محرك الصوت مشغول، انتظر لحظة." to "Speech recognizer is busy."
+                "محرك الصوت مشغول، أوقف التسجيل الحالي أولاً." to "The audio engine is busy. Stop the current recording first."
             SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
-            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
-            -> "اللغة المطلوبة غير مدعومة حالياً في محرك الصوت." to "Selected language pack is unavailable."
+            SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
+                "اللغة المحددة غير موجودة في نموذج TinyASR المثبت." to "The selected language is not present in the installed TinyASR model."
             else ->
                 "تعذر التعرف على الصوت (رمز $code)." to "Speech recognition failed (code $code)."
         }
