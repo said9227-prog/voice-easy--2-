@@ -239,6 +239,11 @@ object CommandParser {
         for (p in closePrefixes) {
             if (n.startsWith(p)) {
                 val target = n.removePrefix(p).trim()
+                    .removePrefix("التطبيق ")
+                    .removePrefix("تطبيق ")
+                    .removePrefix("البرنامج ")
+                    .removePrefix("برنامج ")
+                    .trim()
                 if (target.isNotEmpty()) {
                     return CommandIntent.CloseApp(target)
                 }
