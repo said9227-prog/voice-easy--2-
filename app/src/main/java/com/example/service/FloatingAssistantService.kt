@@ -1,0 +1,1369 @@
+package com.example.service
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.provider.Settings
+import android.speech.SpeechRecognizer
+import android.text.InputType
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.TextView
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import com.example.MainActivity
+import com.example.VoiceEasyApp
+import com.example.core.command.AssistantActionCallbacks
+import com.example.core.command.AssistantVisualState
+import com.example.core.command.CommandExecutionStatus
+import com.example.core.command.CommandIntent
+import com.example.core.command.CommandParser
+import com.example.core.command.VoiceCommandRecognizer
+import com.example.data.preferences.UserPrefs
+import com.example.domain.model.AppLanguage
+import kotlin.math.abs
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
+
+/**
+ * Single-instance Foreground Service powering the ALAWNI VOICE floating microphone bubble.
+ *
+ * Interaction model:
+ * - Single tap on the floating mic bubble: immediately starts listening & executes the command
+ *   (e.g. "إفتح الكاميرا", "إفتح الواتس اب", "شغل الفلاش", "ارفع الصوت").
+ * - Tap while listening: cancels listening cleanly.
+ * - Long-press (or keyboard button on the status pill): opens the quick text command panel.
+ * - Drag: repositions bubble anywhere and remembers position in DataStore.
+ *
+ * Uses lightweight native Android Views (no Compose runtime in background service) for low RAM
+ * and smooth 60fps RMS voice halo animation on mid-range Android 12+ devices.
+ */
+class FloatingAssistantService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var windowManager: WindowManager? = null
+
+    private var bubbleRoot: FrameLayout? = null
+    private var bubblePulseRing: View? = null
+    private var bubbleCore: FrameLayout? = null
+    private var bubbleBg: GradientDrawable? = null
+    private var pulseBg: GradientDrawable? = null
+    private var bubbleParams: WindowManager.LayoutParams? = null
+
+    private var pillView: LinearLayout? = null
+    private var pillDot: View? = null
+    private var pillText: TextView? = null
+    private var pillSubText: TextView? = null
+    private var pillActionsRow: LinearLayout? = null
+    private var pillConfirmRow: LinearLayout? = null
+    private var pillParams: WindowManager.LayoutParams? = null
+
+    private var panelView: View? = null
+    private var panelStatusText: TextView? = null
+    private var panelLastCmdText: TextView? = null
+    private var panelInput: EditText? = null
+
+    private var voiceRecognizer: VoiceCommandRecognizer? = null
+    private var didTryActivityFallback: Boolean = false
+    private var pendingConfirmIntent: CommandIntent? = null
+    private var pendingConfirmRawText: String? = null
+
+    private var currentPrefs = UserPrefs()
+    private var isBubbleVisible = true
+    private var isPanelExpanded = false
+    private var timeoutJob: Job? = null
+    private var statusResetJob: Job? = null
+    private var pulseAnimJob: Job? = null
+    private var visualState: AssistantVisualState = AssistantVisualState.READY
+    private var lastStatusMessage: String = ""
+
+    private val longPressRunnable = Runnable {
+        if (!isPanelExpanded) {
+            hapticPulse(45L)
+            stopListeningInternal(resetUi = false)
+            expandPanel()
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        isRunning = true
+        _runningFlow.value = true
+        windowManager = getSystemService(WindowManager::class.java)
+        createNotificationChannel()
+        startInForeground(includeMicrophone = false)
+
+        VoiceCommandActivity.callback = object : VoiceCommandActivity.Callback {
+            override fun onVoiceReady() {
+                setVisualState(
+                    AssistantVisualState.LISTENING,
+                    if (isArabic()) "تحدث الآن..." else "Listening...",
+                    subText = if (isArabic()) "مثال: إفتح الكاميرا • إفتح الواتس اب" else "Try: Open camera • Open WhatsApp",
+                    showPill = true,
+                    showListeningActions = true,
+                )
+                startIdlePulse()
+            }
+
+            override fun onVoiceRms(level: Float) {
+                animatePulseRing(level)
+            }
+
+            override fun onVoicePartial(text: String) {
+                setVisualState(
+                    AssistantVisualState.LISTENING,
+                    text,
+                    subText = if (isArabic()) "جارٍ الاستماع..." else "Listening...",
+                    showPill = true,
+                    showListeningActions = true,
+                )
+            }
+
+            override fun onVoiceCandidates(candidates: List<String>) {
+                handleRecognizedCandidates(candidates)
+            }
+
+            override fun onVoiceError(message: String) {
+                stopIdlePulse()
+                setVisualState(
+                    AssistantVisualState.ERROR,
+                    message,
+                    showPill = true,
+                )
+            }
+        }
+
+        val container = (application as VoiceEasyApp).container
+        serviceScope.launch {
+            container.preferencesRepository.preferences.collectLatest { prefs ->
+                currentPrefs = prefs
+                applyBubbleAppearance()
+                updateNotification()
+            }
+        }
+
+        if (Settings.canDrawOverlays(this)) {
+            showBubble()
+        } else {
+            isBubbleVisible = false
+            _bubbleVisibleFlow.value = false
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> {
+                if (Settings.canDrawOverlays(this)) {
+                    showBubble()
+                }
+            }
+
+            ACTION_TOGGLE_BUBBLE -> {
+                if (isBubbleVisible) hideBubble() else showBubble()
+            }
+
+            ACTION_HIDE_BUBBLE -> hideBubble()
+
+            ACTION_LISTEN -> {
+                if (Settings.canDrawOverlays(this) && !isBubbleVisible) {
+                    showBubble()
+                }
+                startVoiceCommandListening()
+            }
+
+            ACTION_STOP_LISTEN -> {
+                stopListeningInternal(resetUi = true)
+            }
+
+            ACTION_STOP_SERVICE -> {
+                stopSelf()
+                return START_NOT_STICKY
+            }
+        }
+        updateNotification()
+        return START_STICKY
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onDestroy() {
+        mainHandler.removeCallbacks(longPressRunnable)
+        timeoutJob?.cancel()
+        statusResetJob?.cancel()
+        pulseAnimJob?.cancel()
+        VoiceCommandActivity.callback = null
+        VoiceCommandActivity.activeInstance?.cancelFromService()
+        voiceRecognizer?.destroy()
+        voiceRecognizer = null
+        removePanel()
+        removeStatusPill()
+        removeBubble()
+        serviceScope.cancel()
+        isRunning = false
+        _runningFlow.value = false
+        _bubbleVisibleFlow.value = false
+        super.onDestroy()
+    }
+
+    private fun isArabic(): Boolean = currentPrefs.appLanguage == AppLanguage.ARABIC
+
+    private fun hasMicPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun startInForeground(includeMicrophone: Boolean) {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            val type = if (includeMicrophone && hasMicPermission()) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            }
+            try {
+                startForeground(NOTIFICATION_ID, notification, type)
+            } catch (_: Exception) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                )
+            }
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun startVoiceCommandListening() {
+        removePanel()
+        pendingConfirmIntent = null
+        pendingConfirmRawText = null
+        didTryActivityFallback = false
+        hapticPulse(28L)
+
+        // If mic permission is missing, launch transparent permission trampoline right away
+        if (!hasMicPermission()) {
+            setVisualState(
+                AssistantVisualState.LISTENING,
+                if (isArabic()) "يرجى السماح باستخدام الميكروفون..." else "Allow microphone access...",
+                showPill = true,
+            )
+            VoiceCommandActivity.launch(this, currentPrefs.appLanguage)
+            return
+        }
+
+        // Safely promote foreground type to include MICROPHONE on API 34+ when permitted
+        startInForeground(includeMicrophone = true)
+
+        setVisualState(
+            AssistantVisualState.LISTENING,
+            if (isArabic()) "أسمعك الآن..." else "Listening...",
+            subText = if (isArabic()) "مثال: إفتح الكاميرا • إفتح الواتس اب" else "Try: Open camera • Open WhatsApp",
+            showPill = true,
+            showListeningActions = true,
+        )
+        startIdlePulse()
+        scheduleListenTimeout()
+
+        val recognizer = voiceRecognizer ?: VoiceCommandRecognizer(
+            context = this,
+            listener = object : VoiceCommandRecognizer.Listener {
+                override fun onReadyForSpeech() {
+                    setVisualState(
+                        AssistantVisualState.LISTENING,
+                        if (isArabic()) "تحدث الآن..." else "Speak now...",
+                        subText = if (isArabic()) "مثال: إفتح الكاميرا • إفتح الواتس اب" else "Try: Open camera • Open WhatsApp",
+                        showPill = true,
+                        showListeningActions = true,
+                    )
+                }
+
+                override fun onRmsLevel(normalized: Float) {
+                    animatePulseRing(normalized)
+                }
+
+                override fun onPartialResult(text: String) {
+                    setVisualState(
+                        AssistantVisualState.LISTENING,
+                        text,
+                        subText = if (isArabic()) "جارٍ الاستماع..." else "Listening...",
+                        showPill = true,
+                        showListeningActions = true,
+                    )
+                }
+
+                override fun onResults(candidates: List<String>) {
+                    timeoutJob?.cancel()
+                    stopIdlePulse()
+                    handleRecognizedCandidates(candidates)
+                }
+
+                override fun onError(errorCode: Int, messageAr: String, messageEn: String) {
+                    timeoutJob?.cancel()
+                    stopIdlePulse()
+
+                    // Seamless single fallback to foreground translucent VoiceCommandActivity
+                    // when Android 12–16 blocks background SpeechRecognizer access from a Service
+                    val shouldFallbackToActivity = !didTryActivityFallback && (
+                        errorCode == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+                            errorCode == SpeechRecognizer.ERROR_CLIENT ||
+                            errorCode == SpeechRecognizer.ERROR_AUDIO
+                        )
+                    if (shouldFallbackToActivity) {
+                        didTryActivityFallback = true
+                        VoiceCommandActivity.launch(this@FloatingAssistantService, currentPrefs.appLanguage)
+                        return
+                    }
+
+                    setVisualState(
+                        AssistantVisualState.ERROR,
+                        if (isArabic()) messageAr else messageEn,
+                        showPill = true,
+                    )
+                }
+            },
+        ).also { voiceRecognizer = it }
+
+        recognizer.startListening(currentPrefs.appLanguage)
+    }
+
+    private fun stopListeningInternal(resetUi: Boolean) {
+        timeoutJob?.cancel()
+        stopIdlePulse()
+        voiceRecognizer?.cancel()
+        VoiceCommandActivity.activeInstance?.cancelFromService()
+        if (resetUi) {
+            setVisualState(
+                AssistantVisualState.READY,
+                if (isArabic()) "جاهز" else "Ready",
+                showPill = false,
+            )
+        }
+    }
+
+    private fun handleRecognizedCandidates(candidates: List<String>) {
+        val (bestText, parsed) = CommandParser.parseBest(candidates)
+        if (bestText.isBlank()) {
+            setVisualState(
+                AssistantVisualState.ERROR,
+                if (isArabic()) "لم أسمع شيئاً، اضغط وتحدث." else "Nothing heard. Tap and speak.",
+                showPill = true,
+            )
+            return
+        }
+
+        setVisualState(
+            AssistantVisualState.PROCESSING,
+            bestText,
+            subText = if (isArabic()) "جارٍ فهم الأمر..." else "Understanding...",
+            showPill = true,
+        )
+        executeParsedCommand(rawText = bestText, parsed = parsed, confirmed = false)
+    }
+
+    private fun executeTextCommand(text: String) {
+        val parsed = CommandParser.parse(text)
+        executeParsedCommand(rawText = text, parsed = parsed, confirmed = false)
+    }
+
+    private fun executeParsedCommand(
+        rawText: String,
+        parsed: CommandIntent,
+        confirmed: Boolean,
+    ) {
+        val container = (application as VoiceEasyApp).container
+        val ar = isArabic()
+
+        if (parsed.requiresConfirmation && !confirmed) {
+            pendingConfirmIntent = parsed
+            pendingConfirmRawText = rawText
+            val msg = if (ar) "تأكيد تنفيذ: $rawText؟" else "Confirm action: $rawText?"
+            setVisualState(
+                AssistantVisualState.UNDERSTOOD,
+                msg,
+                subText = if (ar) "أمر حساس" else "Sensitive command",
+                showPill = true,
+                showConfirmActions = true,
+            )
+            serviceScope.launch {
+                container.commandLogRepository.log(
+                    rawUtterance = rawText,
+                    understoodAction = if (ar) "بانتظار التأكيد" else "Needs confirmation",
+                    category = parsed.category.name,
+                    status = CommandExecutionStatus.NEEDS_CONFIRMATION.name,
+                    resultMessage = msg,
+                )
+            }
+            return
+        }
+
+        pendingConfirmIntent = null
+        pendingConfirmRawText = null
+        setVisualState(
+            AssistantVisualState.EXECUTING,
+            rawText,
+            subText = if (ar) "جارٍ التنفيذ..." else "Executing...",
+            showPill = true,
+        )
+
+        val result = container.commandExecutor.execute(
+            intent = parsed,
+            language = currentPrefs.appLanguage,
+            callbacks = object : AssistantActionCallbacks {
+                override fun onStartDictation() {
+                    container.assistantEvents.tryEmit(AssistantEvent.StartListening)
+                    openMainApp()
+                }
+
+                override fun onStopDictation() {
+                    container.assistantEvents.tryEmit(AssistantEvent.StopListening)
+                }
+
+                override fun onSaveCurrentText() {
+                    container.assistantEvents.tryEmit(AssistantEvent.SaveCurrentText)
+                }
+
+                override fun onCopyCurrentText(): Boolean {
+                    container.assistantEvents.tryEmit(AssistantEvent.CopyCurrentText)
+                    return true
+                }
+
+                override fun onAppendDictatedText(text: String) {
+                    container.assistantEvents.tryEmit(AssistantEvent.AppendText(text))
+                }
+
+                override fun onHideOverlay() {
+                    hideBubble()
+                }
+            },
+        )
+
+        val state = if (result.status == CommandExecutionStatus.EXECUTED) {
+            AssistantVisualState.SUCCESS
+        } else {
+            AssistantVisualState.ERROR
+        }
+
+        if (state == AssistantVisualState.SUCCESS) {
+            hapticPulse(22L)
+        }
+
+        setVisualState(
+            state = state,
+            message = result.message,
+            subText = if (state == AssistantVisualState.SUCCESS) "«$rawText»" else result.understoodLabel,
+            showPill = true,
+        )
+        panelLastCmdText?.text = "${result.understoodLabel}: ${result.message}"
+
+        if (currentPrefs.voiceFeedbackTts && result.shouldSpeak) {
+            container.speakOffline(result.message, currentPrefs.appLanguage)
+        }
+
+        serviceScope.launch {
+            container.commandLogRepository.log(
+                rawUtterance = rawText,
+                understoodAction = result.understoodLabel,
+                category = result.intent.category.name,
+                status = result.status.name,
+                resultMessage = result.message,
+            )
+        }
+    }
+
+    private fun openMainApp() {
+        removePanel()
+        startActivity(
+            Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            },
+        )
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "ALAWNI VOICE Assistant",
+                NotificationManager.IMPORTANCE_LOW,
+            ).apply {
+                description = "Persistent status & quick controls for ALAWNI VOICE floating assistant"
+                setShowBadge(false)
+            }
+            getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        val ar = isArabic()
+        val stateLabel = when (visualState) {
+            AssistantVisualState.READY -> if (ar) "اضغط على الدائرة العائمة للتحدث" else "Tap floating bubble to speak"
+            AssistantVisualState.LISTENING -> if (ar) "الحالة: يستمع الآن..." else "Status: Listening..."
+            AssistantVisualState.PROCESSING -> if (ar) "الحالة: يفهم الأمر..." else "Status: Understanding..."
+            AssistantVisualState.UNDERSTOOD -> if (ar) "الحالة: تم فهم الأمر" else "Status: Command understood"
+            AssistantVisualState.EXECUTING -> if (ar) "الحالة: ينفذ الأمر..." else "Status: Executing..."
+            AssistantVisualState.SUCCESS -> if (ar) "الحالة: تم التنفيذ" else "Status: Done"
+            AssistantVisualState.ERROR -> if (ar) "الحالة: تعذر التنفيذ" else "Status: Error"
+        }
+
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+
+        val listenPi = actionPendingIntent(ACTION_LISTEN, 1)
+        val stopListenPi = actionPendingIntent(ACTION_STOP_LISTEN, 2)
+        val togglePi = actionPendingIntent(ACTION_TOGGLE_BUBBLE, 3)
+
+        val toggleLabel = if (isBubbleVisible) {
+            if (ar) "إخفاء" else "Hide"
+        } else {
+            if (ar) "إظهار" else "Show"
+        }
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("ALAWNI VOICE")
+            .setContentText(if (lastStatusMessage.isNotBlank()) lastStatusMessage else stateLabel)
+            .setContentIntent(openIntent)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .addAction(0, if (ar) "استماع" else "Listen", listenPi)
+            .addAction(0, if (ar) "إيقاف" else "Stop", stopListenPi)
+            .addAction(0, toggleLabel, togglePi)
+            .build()
+    }
+
+    private fun actionPendingIntent(action: String, code: Int): PendingIntent {
+        val intent = Intent(this, FloatingAssistantService::class.java).apply {
+            this.action = action
+        }
+        return PendingIntent.getService(
+            this,
+            code,
+            intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    }
+
+    private fun updateNotification() {
+        getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, buildNotification())
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun showBubble() {
+        if (!Settings.canDrawOverlays(this)) return
+        if (bubbleRoot != null) {
+            bubbleRoot?.visibility = View.VISIBLE
+            isBubbleVisible = true
+            _bubbleVisibleFlow.value = true
+            updateNotification()
+            return
+        }
+
+        val coreSizePx = dp(currentPrefs.overlaySizeDp)
+        val haloPadPx = dp(12)
+        val outerSizePx = coreSizePx + haloPadPx * 2
+
+        val pBg = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(COLOR_PRIMARY_PULSE)
+        }
+        pulseBg = pBg
+
+        val pulseRing = View(this).apply {
+            background = pBg
+            alpha = 0f
+            scaleX = 0.85f
+            scaleY = 0.85f
+        }
+        bubblePulseRing = pulseRing
+
+        val bg = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(COLOR_PRIMARY)
+            setStroke(dp(2), Color.WHITE)
+        }
+        bubbleBg = bg
+
+        val icon = ImageView(this).apply {
+            setImageResource(android.R.drawable.ic_btn_speak_now)
+            setColorFilter(Color.WHITE)
+            val pad = dp(13)
+            setPadding(pad, pad, pad, pad)
+        }
+
+        val core = FrameLayout(this).apply {
+            background = bg
+            elevation = dp(8).toFloat()
+            addView(
+                icon,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            contentDescription = "ALAWNI VOICE"
+        }
+        bubbleCore = core
+
+        val root = FrameLayout(this).apply {
+            alpha = currentPrefs.overlayOpacity
+            clipChildren = false
+            clipToPadding = false
+            addView(
+                pulseRing,
+                FrameLayout.LayoutParams(coreSizePx, coreSizePx, Gravity.CENTER),
+            )
+            addView(
+                core,
+                FrameLayout.LayoutParams(coreSizePx, coreSizePx, Gravity.CENTER),
+            )
+        }
+
+        val overlayType = overlayWindowType()
+        val params = WindowManager.LayoutParams(
+            outerSizePx,
+            outerSizePx,
+            overlayType,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = currentPrefs.overlayLastX
+            y = currentPrefs.overlayLastY
+        }
+
+        var initialX = 0
+        var initialY = 0
+        var touchX = 0f
+        var touchY = 0f
+        var moved = false
+        var longPressed = false
+
+        val localLongPress = Runnable {
+            if (!moved) {
+                longPressed = true
+                longPressRunnable.run()
+            }
+        }
+
+        root.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    initialX = params.x
+                    initialY = params.y
+                    touchX = event.rawX
+                    touchY = event.rawY
+                    moved = false
+                    longPressed = false
+                    mainHandler.removeCallbacks(localLongPress)
+                    mainHandler.postDelayed(localLongPress, 480L)
+                    core.animate().scaleX(0.92f).scaleY(0.92f).setDuration(90L).start()
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - touchX).toInt()
+                    val dy = (event.rawY - touchY).toInt()
+                    if (abs(dx) > dp(6) || abs(dy) > dp(6)) {
+                        moved = true
+                        mainHandler.removeCallbacks(localLongPress)
+                    }
+                    params.x = initialX + dx
+                    params.y = (initialY + dy).coerceAtLeast(0)
+                    try {
+                        windowManager?.updateViewLayout(root, params)
+                        repositionStatusPill()
+                    } catch (_: Exception) {
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(localLongPress)
+                    core.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                    if (event.actionMasked == MotionEvent.ACTION_UP && !longPressed) {
+                        if (!moved) {
+                            if (visualState == AssistantVisualState.LISTENING) {
+                                hapticPulse(20L)
+                                stopListeningInternal(resetUi = true)
+                            } else {
+                                startVoiceCommandListening()
+                            }
+                        } else {
+                            val container = (application as VoiceEasyApp).container
+                            serviceScope.launch {
+                                container.preferencesRepository.setOverlayPosition(params.x, params.y)
+                            }
+                        }
+                    }
+                    true
+                }
+
+                else -> false
+            }
+        }
+
+        bubbleParams = params
+        bubbleRoot = root
+        try {
+            windowManager?.addView(root, params)
+            isBubbleVisible = true
+            _bubbleVisibleFlow.value = true
+            updateNotification()
+        } catch (_: Exception) {
+            bubbleRoot = null
+            isBubbleVisible = false
+            _bubbleVisibleFlow.value = false
+        }
+    }
+
+    private fun hideBubble() {
+        stopListeningInternal(resetUi = false)
+        removePanel()
+        removeStatusPill()
+        bubbleRoot?.visibility = View.GONE
+        isBubbleVisible = false
+        _bubbleVisibleFlow.value = false
+        updateNotification()
+    }
+
+    private fun removeBubble() {
+        bubbleRoot?.let { v ->
+            try {
+                windowManager?.removeView(v)
+            } catch (_: Exception) {
+            }
+        }
+        bubbleRoot = null
+        bubbleCore = null
+        bubblePulseRing = null
+    }
+
+    private fun applyBubbleAppearance() {
+        val root = bubbleRoot ?: return
+        val core = bubbleCore ?: return
+        val pulse = bubblePulseRing ?: return
+        val params = bubbleParams ?: return
+        val coreSizePx = dp(currentPrefs.overlaySizeDp)
+        val outerSizePx = coreSizePx + dp(24)
+
+        params.width = outerSizePx
+        params.height = outerSizePx
+        core.layoutParams = FrameLayout.LayoutParams(coreSizePx, coreSizePx, Gravity.CENTER)
+        pulse.layoutParams = FrameLayout.LayoutParams(coreSizePx, coreSizePx, Gravity.CENTER)
+        root.alpha = currentPrefs.overlayOpacity
+        try {
+            windowManager?.updateViewLayout(root, params)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun startIdlePulse() {
+        pulseAnimJob?.cancel()
+        bubblePulseRing?.visibility = View.VISIBLE
+        pulseAnimJob = serviceScope.launch {
+            while (visualState == AssistantVisualState.LISTENING) {
+                bubblePulseRing?.animate()
+                    ?.alpha(0.45f)
+                    ?.scaleX(1.32f)
+                    ?.scaleY(1.32f)
+                    ?.setDuration(600L)
+                    ?.start()
+                delay(620L)
+                bubblePulseRing?.animate()
+                    ?.alpha(0.18f)
+                    ?.scaleX(1.04f)
+                    ?.scaleY(1.04f)
+                    ?.setDuration(550L)
+                    ?.start()
+                delay(570L)
+            }
+        }
+    }
+
+    private fun animatePulseRing(normalizedRms: Float) {
+        if (visualState != AssistantVisualState.LISTENING) return
+        val ring = bubblePulseRing ?: return
+        val targetScale = 1.02f + normalizedRms * 0.48f
+        val targetAlpha = 0.25f + normalizedRms * 0.50f
+        ring.scaleX = targetScale
+        ring.scaleY = targetScale
+        ring.alpha = targetAlpha
+    }
+
+    private fun stopIdlePulse() {
+        pulseAnimJob?.cancel()
+        pulseAnimJob = null
+        bubblePulseRing?.animate()
+            ?.alpha(0f)
+            ?.scaleX(0.85f)
+            ?.scaleY(0.85f)
+            ?.setDuration(180L)
+            ?.start()
+    }
+
+    private fun showOrUpdateStatusPill(
+        state: AssistantVisualState,
+        primary: String,
+        subText: String? = null,
+        showListeningActions: Boolean = false,
+        showConfirmActions: Boolean = false,
+    ) {
+        if (!Settings.canDrawOverlays(this)) return
+        val ar = isArabic()
+        val accentColor = colorForState(state)
+
+        if (pillView == null) {
+            val cardBg = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(18).toFloat()
+                setColor(Color.parseColor("#FAFFFFFF"))
+                setStroke(dp(1), Color.parseColor("#CBD5E1"))
+            }
+
+            val root = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = cardBg
+                val padH = dp(14)
+                val padV = dp(10)
+                setPadding(padH, padV, padH, padV)
+                elevation = dp(10).toFloat()
+                layoutDirection = if (ar) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+            }
+
+            val topRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+
+            val dot = View(this).apply {
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(accentColor)
+                }
+                layoutParams = LinearLayout.LayoutParams(dp(10), dp(10)).apply {
+                    marginEnd = dp(8)
+                }
+            }
+            pillDot = dot
+
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+
+            val mainTv = TextView(this).apply {
+                setTextColor(Color.parseColor("#0F172A"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                typeface = Typeface.DEFAULT_BOLD
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            pillText = mainTv
+
+            val subTv = TextView(this).apply {
+                setTextColor(Color.parseColor("#64748B"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            pillSubText = subTv
+
+            textCol.addView(mainTv)
+            textCol.addView(subTv)
+
+            val actionsRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+
+            val keyboardBtn = TextView(this).apply {
+                text = "⌨"
+                setTextColor(Color.parseColor("#334155"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                contentDescription = if (ar) "كتابة أمر" else "Type command"
+                setOnClickListener {
+                    stopListeningInternal(resetUi = false)
+                    removeStatusPill()
+                    expandPanel()
+                }
+            }
+            val cancelBtn = TextView(this).apply {
+                text = "✕"
+                setTextColor(Color.parseColor("#DC2626"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                setPadding(dp(8), dp(4), dp(6), dp(4))
+                contentDescription = if (ar) "إلغاء" else "Cancel"
+                setOnClickListener {
+                    stopListeningInternal(resetUi = true)
+                }
+            }
+            actionsRow.addView(keyboardBtn)
+            actionsRow.addView(cancelBtn)
+            pillActionsRow = actionsRow
+
+            topRow.addView(dot)
+            topRow.addView(textCol)
+            topRow.addView(actionsRow)
+
+            val confirmRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(8), 0, 0)
+                visibility = View.GONE
+            }
+            val confirmBtn = Button(this).apply {
+                text = if (ar) "تأكيد" else "Confirm"
+                setOnClickListener {
+                    val intent = pendingConfirmIntent
+                    val raw = pendingConfirmRawText
+                    if (intent != null && raw != null) {
+                        executeParsedCommand(raw, intent, confirmed = true)
+                    }
+                }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val dismissBtn = Button(this).apply {
+                text = if (ar) "إلغاء" else "Cancel"
+                setOnClickListener {
+                    pendingConfirmIntent = null
+                    pendingConfirmRawText = null
+                    setVisualState(AssistantVisualState.READY, if (ar) "تم الإلغاء" else "Cancelled", showPill = false)
+                }
+                layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            confirmRow.addView(confirmBtn)
+            confirmRow.addView(dismissBtn)
+            pillConfirmRow = confirmRow
+
+            root.addView(topRow)
+            root.addView(confirmRow)
+
+            val maxWidthPx = (resources.displayMetrics.widthPixels * 0.88f).toInt().coerceAtMost(dp(330))
+            val params = WindowManager.LayoutParams(
+                maxWidthPx,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                overlayWindowType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                PixelFormat.TRANSLUCENT,
+            ).apply {
+                gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                y = computePillY()
+            }
+
+            pillParams = params
+            pillView = root
+            try {
+                windowManager?.addView(root, params)
+            } catch (_: Exception) {
+                pillView = null
+                return
+            }
+        }
+
+        (pillDot?.background as? GradientDrawable)?.setColor(accentColor)
+        pillText?.text = primary
+        if (subText.isNullOrBlank()) {
+            pillSubText?.visibility = View.GONE
+        } else {
+            pillSubText?.text = subText
+            pillSubText?.visibility = View.VISIBLE
+        }
+        pillActionsRow?.visibility = if (showListeningActions) View.VISIBLE else View.GONE
+        pillConfirmRow?.visibility = if (showConfirmActions) View.VISIBLE else View.GONE
+        repositionStatusPill()
+    }
+
+    private fun computePillY(): Int {
+        val screenH = resources.displayMetrics.heightPixels
+        val bParams = bubbleParams
+        if (bParams == null) return dp(72)
+        val bubbleCenterY = bParams.y + bParams.height / 2
+        return if (bubbleCenterY > screenH / 2) {
+            (bParams.y - dp(86)).coerceAtLeast(dp(44))
+        } else {
+            (bParams.y + bParams.height + dp(10)).coerceAtMost(screenH - dp(140))
+        }
+    }
+
+    private fun repositionStatusPill() {
+        val v = pillView ?: return
+        val p = pillParams ?: return
+        p.y = computePillY()
+        try {
+            windowManager?.updateViewLayout(v, p)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun removeStatusPill() {
+        pillView?.let { v ->
+            try {
+                windowManager?.removeView(v)
+            } catch (_: Exception) {
+            }
+        }
+        pillView = null
+        pillDot = null
+        pillText = null
+        pillSubText = null
+        pillActionsRow = null
+        pillConfirmRow = null
+        pillParams = null
+    }
+
+    private fun expandPanel() {
+        if (!Settings.canDrawOverlays(this)) return
+        removePanel()
+
+        val ar = isArabic()
+        val panelBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(20).toFloat()
+            setColor(Color.WHITE)
+            setStroke(dp(1), Color.parseColor("#CBD5E1"))
+        }
+
+        val containerView = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = panelBg
+            val pad = dp(14)
+            setPadding(pad, pad, pad, pad)
+            elevation = dp(12).toFloat()
+            layoutDirection = if (ar) View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val title = TextView(this).apply {
+            text = "ALAWNI VOICE"
+            setTextColor(COLOR_PRIMARY)
+            typeface = Typeface.DEFAULT_BOLD
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val closeBtn = TextView(this).apply {
+            text = "✕"
+            setTextColor(Color.parseColor("#475569"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            setOnClickListener { removePanel() }
+        }
+        headerRow.addView(title)
+        headerRow.addView(closeBtn)
+
+        val statusTv = TextView(this).apply {
+            text = if (lastStatusMessage.isNotBlank()) lastStatusMessage else if (ar) "اضغط استماع أو اكتب أمراً" else "Tap Listen or type a command"
+            setTextColor(Color.parseColor("#334155"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        panelStatusText = statusTv
+
+        val inputEt = EditText(this).apply {
+            hint = if (ar) "مثال: إفتح الكاميرا • إفتح الواتس اب" else "e.g. Open camera • Open WhatsApp"
+            setTextColor(Color.parseColor("#0F172A"))
+            setHintTextColor(Color.parseColor("#94A3B8"))
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine(true)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(Color.parseColor("#F1F5F9"))
+            }
+        }
+        panelInput = inputEt
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(8), 0, dp(4))
+        }
+
+        val runBtn = Button(this).apply {
+            text = if (ar) "تنفيذ" else "Run"
+            setOnClickListener {
+                val cmd = inputEt.text.toString().trim()
+                if (cmd.isNotEmpty()) {
+                    executeTextCommand(cmd)
+                    inputEt.setText("")
+                }
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val listenBtn = Button(this).apply {
+            text = if (ar) "استماع" else "Listen"
+            setOnClickListener {
+                removePanel()
+                startVoiceCommandListening()
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        btnRow.addView(runBtn)
+        btnRow.addView(listenBtn)
+
+        val utilRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val openAppBtn = Button(this).apply {
+            text = if (ar) "فتح التطبيق" else "Open App"
+            setOnClickListener { openMainApp() }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val hideBtn = Button(this).apply {
+            text = if (ar) "إخفاء الدائرة" else "Hide Bubble"
+            setOnClickListener { hideBubble() }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        utilRow.addView(openAppBtn)
+        utilRow.addView(hideBtn)
+
+        val lastTv = TextView(this).apply {
+            setTextColor(Color.parseColor("#64748B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setPadding(0, dp(4), 0, 0)
+        }
+        panelLastCmdText = lastTv
+
+        containerView.addView(headerRow)
+        containerView.addView(statusTv)
+        containerView.addView(inputEt)
+        containerView.addView(btnRow)
+        containerView.addView(utilRow)
+        containerView.addView(lastTv)
+
+        val widthPx = (resources.displayMetrics.widthPixels * 0.86f).toInt().coerceAtMost(dp(340))
+        val params = WindowManager.LayoutParams(
+            widthPx,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.CENTER
+        }
+
+        panelView = containerView
+        try {
+            windowManager?.addView(containerView, params)
+            isPanelExpanded = true
+        } catch (_: Exception) {
+            panelView = null
+            isPanelExpanded = false
+        }
+    }
+
+    private fun removePanel() {
+        panelView?.let { v ->
+            try {
+                windowManager?.removeView(v)
+            } catch (_: Exception) {
+            }
+        }
+        panelView = null
+        panelStatusText = null
+        panelLastCmdText = null
+        panelInput = null
+        isPanelExpanded = false
+    }
+
+    private fun setVisualState(
+        state: AssistantVisualState,
+        message: String,
+        subText: String? = null,
+        showPill: Boolean = false,
+        showListeningActions: Boolean = false,
+        showConfirmActions: Boolean = false,
+    ) {
+        visualState = state
+        lastStatusMessage = message
+        val color = colorForState(state)
+        bubbleBg?.setColor(color)
+        pulseBg?.setColor(color)
+        panelStatusText?.text = message
+
+        if (showPill) {
+            showOrUpdateStatusPill(
+                state = state,
+                primary = message,
+                subText = subText,
+                showListeningActions = showListeningActions,
+                showConfirmActions = showConfirmActions,
+            )
+        } else {
+            removeStatusPill()
+        }
+        updateNotification()
+
+        statusResetJob?.cancel()
+        if (state == AssistantVisualState.SUCCESS || state == AssistantVisualState.ERROR) {
+            val hideDelay = if (state == AssistantVisualState.SUCCESS) 2400L else 3600L
+            statusResetJob = serviceScope.launch {
+                delay(hideDelay)
+                if (visualState == state) {
+                    visualState = AssistantVisualState.READY
+                    lastStatusMessage = ""
+                    bubbleBg?.setColor(COLOR_PRIMARY)
+                    pulseBg?.setColor(COLOR_PRIMARY)
+                    removeStatusPill()
+                    updateNotification()
+                }
+            }
+        }
+    }
+
+    private fun colorForState(state: AssistantVisualState): Int = when (state) {
+        AssistantVisualState.READY -> COLOR_PRIMARY
+        AssistantVisualState.LISTENING -> COLOR_LISTENING
+        AssistantVisualState.PROCESSING, AssistantVisualState.EXECUTING -> COLOR_WORKING
+        AssistantVisualState.UNDERSTOOD -> COLOR_INFO
+        AssistantVisualState.SUCCESS -> COLOR_SUCCESS
+        AssistantVisualState.ERROR -> COLOR_ERROR
+    }
+
+    private fun scheduleListenTimeout() {
+        timeoutJob?.cancel()
+        timeoutJob = serviceScope.launch {
+            delay(currentPrefs.listenTimeoutSeconds * 1000L)
+            if (visualState == AssistantVisualState.LISTENING) {
+                stopListeningInternal(resetUi = false)
+                setVisualState(
+                    AssistantVisualState.READY,
+                    if (isArabic()) "انتهت مدة الاستماع تلقائياً" else "Listening timed out",
+                    showPill = false,
+                )
+            }
+        }
+    }
+
+    private fun overlayWindowType(): Int = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+    } else {
+        @Suppress("DEPRECATION")
+        WindowManager.LayoutParams.TYPE_PHONE
+    }
+
+    private fun hapticPulse(durationMs: Long) {
+        if (!currentPrefs.hapticFeedback) return
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(VibratorManager::class.java)
+                vm?.defaultVibrator?.vibrate(
+                    VibrationEffect.createOneShot(durationMs, VibrationEffect.DEFAULT_AMPLITUDE),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                val v = getSystemService(Vibrator::class.java)
+                v?.vibrate(VibrationEffect.createOneShot(durationMs, VibrationEffect.DEFAULT_AMPLITUDE))
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun dp(value: Int): Int = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_DIP,
+        value.toFloat(),
+        resources.displayMetrics,
+    ).toInt()
+
+    sealed interface AssistantEvent {
+        data object StartListening : AssistantEvent
+        data object StopListening : AssistantEvent
+        data object SaveCurrentText : AssistantEvent
+        data object CopyCurrentText : AssistantEvent
+        data class AppendText(val text: String) : AssistantEvent
+    }
+
+    companion object {
+        private val COLOR_PRIMARY = Color.parseColor("#0F6F6D")
+        private val COLOR_PRIMARY_PULSE = Color.parseColor("#550F6F6D")
+        private val COLOR_LISTENING = Color.parseColor("#DC2626")
+        private val COLOR_WORKING = Color.parseColor("#D97706")
+        private val COLOR_INFO = Color.parseColor("#0284C7")
+        private val COLOR_SUCCESS = Color.parseColor("#059669")
+        private val COLOR_ERROR = Color.parseColor("#B91C1C")
+
+        const val CHANNEL_ID = "alawni_voice_assistant"
+        const val NOTIFICATION_ID = 4107
+        const val ACTION_START = "com.voiceeasy.app.action.START_ASSISTANT"
+        const val ACTION_STOP_SERVICE = "com.voiceeasy.app.action.STOP_ASSISTANT"
+        const val ACTION_TOGGLE_BUBBLE = "com.voiceeasy.app.action.TOGGLE_BUBBLE"
+        const val ACTION_HIDE_BUBBLE = "com.voiceeasy.app.action.HIDE_BUBBLE"
+        const val ACTION_LISTEN = "com.voiceeasy.app.action.LISTEN"
+        const val ACTION_STOP_LISTEN = "com.voiceeasy.app.action.STOP_LISTEN"
+
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
+        private val _runningFlow = MutableStateFlow(false)
+        val runningFlow: StateFlow<Boolean> = _runningFlow.asStateFlow()
+
+        private val _bubbleVisibleFlow = MutableStateFlow(false)
+        val bubbleVisibleFlow: StateFlow<Boolean> = _bubbleVisibleFlow.asStateFlow()
+
+        fun startService(context: Context, action: String = ACTION_START) {
+            val intent = Intent(context, FloatingAssistantService::class.java).apply {
+                this.action = action
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stopService(context: Context) {
+            context.stopService(Intent(context, FloatingAssistantService::class.java))
+        }
+    }
+}

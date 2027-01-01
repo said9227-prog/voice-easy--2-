@@ -1,0 +1,6 @@
+{
+  "name": "ALAWNI VOICE",
+  "description": "Offline Arabic and English voice-controlled Android assistant with floating bubble, smart command center, and TinyASR speech-to-text.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
