@@ -61,10 +61,10 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_VERSION }}
-          targets: aarch64-linux-android,armv7-linux-androideabi
+          targets: aarch64-linux-android
 
       - name: Cache Cargo registry and build targets
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
@@ -87,7 +87,7 @@ jobs:
           set -euo pipefail
           cargo test --manifest-path native/tinyasr-src/Cargo.toml --lib --features c-api
 
-      - name: Cross-compile libtinyasr.a for arm64-v8a and armeabi-v7a
+      - name: Cross-compile libtinyasr.a for arm64-v8a only (TinyASR ARMv7 requires unsupported NEON)
         run: |
           set -euo pipefail
           TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -95,27 +95,19 @@ jobs:
           export CC_aarch64_linux_android="${TOOLCHAIN}/aarch64-linux-android${ANDROID_API_LEVEL}-clang"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/aarch64-linux-android${ANDROID_API_LEVEL}-clang"
 
-          export AR_armv7_linux_androideabi="${TOOLCHAIN}/llvm-ar"
-          export CC_armv7_linux_androideabi="${TOOLCHAIN}/armv7a-linux-androideabi${ANDROID_API_LEVEL}-clang"
-          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="${TOOLCHAIN}/armv7a-linux-androideabi${ANDROID_API_LEVEL}-clang"
 
           cargo build --manifest-path native/tinyasr-src/Cargo.toml \
             --release --features c-api --target aarch64-linux-android
-          cargo build --manifest-path native/tinyasr-src/Cargo.toml \
-            --release --features c-api --target armv7-linux-androideabi
 
-          mkdir -p native/prebuilt/arm64-v8a native/prebuilt/armeabi-v7a
+          mkdir -p native/prebuilt/arm64-v8a
           cp native/tinyasr-src/target/aarch64-linux-android/release/libtinyasr.a native/prebuilt/arm64-v8a/libtinyasr.a
-          cp native/tinyasr-src/target/armv7-linux-androideabi/release/libtinyasr.a native/prebuilt/armeabi-v7a/libtinyasr.a
           cp native/tinyasr-src/include/tinyasr.h native/include/tinyasr.h
           cp native/tinyasr-src/include/tinylid.h native/include/tinylid.h
 
           # Verify static archives are non-empty and built for Android ABIs
           test -s native/prebuilt/arm64-v8a/libtinyasr.a
-          test -s native/prebuilt/armeabi-v7a/libtinyasr.a
           "${TOOLCHAIN}/llvm-readobj" --file-headers native/prebuilt/arm64-v8a/libtinyasr.a | grep -m1 "Arch:"
-          "${TOOLCHAIN}/llvm-readobj" --file-headers native/prebuilt/armeabi-v7a/libtinyasr.a | grep -m1 "Arch:"
-          ls -lh native/prebuilt/arm64-v8a/ native/prebuilt/armeabi-v7a/
+          ls -lh native/prebuilt/arm64-v8a/
 
       - name: Configure debug keystore from GitHub Secrets (with safe fallback)
         env:
@@ -169,7 +161,6 @@ jobs:
 
           "${BT_DIR}/aapt2" dump badging "$APK" | grep -E "package: name='com.voiceeasy.app'|application-label:|native-code:"
           unzip -l "$APK" | grep "lib/arm64-v8a/libvoiceeasy_tinyasr.so"
-          unzip -l "$APK" | grep "lib/armeabi-v7a/libvoiceeasy_tinyasr.so"
           "${BT_DIR}/apksigner" verify --verbose "$APK"
 
       - name: Upload Voice Easy APK artifact
