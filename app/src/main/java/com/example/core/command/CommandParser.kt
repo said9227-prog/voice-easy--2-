@@ -235,7 +235,7 @@ object CommandParser {
         }
 
         // 9. Close app request (note: Android restricts force-stopping other apps)
-        val closePrefixes = listOf("close ", "exit ", "quit ", "اغلق ", "اقفل ", "سكر ")
+        val closePrefixes = listOf("close ", "exit ", "quit ", "اغلق ", "اغلاق ", "اقفل ", "سكر ")
         for (p in closePrefixes) {
             if (n.startsWith(p)) {
                 val target = n.removePrefix(p).trim()
