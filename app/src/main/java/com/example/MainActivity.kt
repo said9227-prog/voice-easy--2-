@@ -24,11 +24,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Mic
@@ -66,6 +68,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.domain.model.AppLanguage
 import com.example.presentation.VoiceEasyViewModel
+import com.example.presentation.apps.AppsScreen
 import com.example.presentation.assistant.AssistantChatScreen
 import com.example.presentation.assistant.HomeDashboardScreen
 import com.example.presentation.commands.CommandCenterScreen
@@ -92,6 +95,7 @@ private enum class AppTab(
     ASSISTANT(Icons.Filled.AutoAwesome, Icons.Outlined.AutoAwesome, "المساعد", "Assistant", "nav_assistant"),
     DICTATE(Icons.Filled.Mic, Icons.Outlined.Mic, "الإملاء", "Dictate", "nav_record"),
     COMMANDS(Icons.Filled.Terminal, Icons.Outlined.Terminal, "الأوامر", "Commands", "nav_commands"),
+    APPS(Icons.Filled.Apps, Icons.Outlined.Apps, "التطبيقات", "Apps", "nav_apps"),
     HISTORY(Icons.Filled.History, Icons.Outlined.History, "السجل", "History", "nav_history"),
 }
 
@@ -561,6 +565,11 @@ private fun AlawniVoiceRoot(viewModel: VoiceEasyViewModel) {
                             viewModel.executeCommand(cmd)
                             currentTab = AppTab.ASSISTANT
                         },
+                    )
+
+                    AppTab.APPS -> AppsScreen(
+                        appLanguage = prefs.appLanguage,
+                        onMessage = viewModel::notifyMessage,
                     )
 
                     AppTab.HISTORY -> {
