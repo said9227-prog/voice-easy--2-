@@ -1256,7 +1256,7 @@ class FloatingAssistantService : Service() {
             setPadding(0, dp(3), 0, dp(8))
         }
         val search = EditText(this).apply {
-            hint = if (ar) "ابحث عن تطبيق..." else "Search apps..."
+            this.hint = if (ar) "ابحث عن تطبيق..." else "Search apps..."
             setSingleLine(true)
             inputType = InputType.TYPE_CLASS_TEXT
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
@@ -1269,7 +1269,7 @@ class FloatingAssistantService : Service() {
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val scroll = ScrollView(this).apply {
             isFillViewport = false
-            addView(list, ScrollView.LayoutParams(ScrollView.LayoutParams.MATCH_PARENT, ScrollView.LayoutParams.WRAP_CONTENT))
+            addView(list)
         }
         val launcherIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val installedApps = packageManager.queryIntentActivities(launcherIntent, 0)
