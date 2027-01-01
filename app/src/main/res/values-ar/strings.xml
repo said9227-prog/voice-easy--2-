@@ -2,5 +2,5 @@
     <string name="app_name">ALAWNI VOICE</string>
     <string name="app_tagline">العوني للصوت — مساعدك الصوتي دون إنترنت</string>
     <string name="file_provider_desc">تسجيلات ALAWNI VOICE الصوتية</string>
-    <string name="accessibility_service_desc">خدمة اختيارية لتنفيذ الأوامر الصوتية للعودة للرئيسية وعرض التطبيقات الأخيرة وفتح الإشعارات وقفل الشاشة. لا يقرأ العوني للصوت محتوى الشاشة الخاص.</string>
+    <string name="accessibility_service_desc">خدمة اختيارية لتنفيذ أوامر التنقل وإغلاق التطبيقات التي يطلبها المستخدم. تقرأ شاشة إعدادات Android فقط أثناء تأكيد فرض الإيقاف.</string>
 </resources>
